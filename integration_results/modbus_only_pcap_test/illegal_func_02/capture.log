@@ -1,0 +1,4 @@
+Capturing on 'Adapter for loopback traffic capture'
+File: C:\CS5390Project\integration_results\modbus_only_pcap_test\illegal_func_02\traffic.pcapng
+Packets: 1 Packets: 133 Packets: 305 Packets: 463 Packets: 629 Packets: 809 Packets: 965 Packets: 1133 Packets: 1305 Packets: 1449 Packets: 1613 Packets: 1773 Packets: 1945 Packets: 2109 Packets: 2265 Packets: 2441 Packets: 2623 Packets: 2777 Packets: 2929 Packets: 3081 Packets: 3229 Packets: 3401 Packets: 3565 Packets: 3729 Packets: 3895 Packets: 4062 Packets: 4225 Packets: 4381 Packets: 4545 Packets: 4689 Packets: 4857 Packets: 5013 Packets: 5161 Packets: 5325 Packets: 5489 Packets: 5661 Packets: 5817 Packets: 5977 Packets: 6032 Packets captured: 6032
+Packets received/dropped on interface 'Adapter for loopback traffic capture': 6032/0 (pcap:0/dumpcap:0/flushed:0/ps_ifdrop:0) (100.0%)

@@ -1,28 +1,37 @@
 """
-Multi-client / random-attacker Modbus lab built ONLY from what's on
-`main`: the real pymodbus server (modbus_lab_setup/modbus_lab/modbus_server.py),
+Multi-client / random-attacker Modbus lab built from what's on `main`:
+the real pymodbus server (modbus_lab_setup/modbus_lab/modbus_server.py),
 the raw-packet format from attacker.py, and the merged generic detector
-(modbus_ids/generic_pipeline.py). No code from Paola's unmerged
-integrated_ids branch is used anywhere in this script.
+(modbus_ids/generic_pipeline.py).
+
+Ground truth is matched the SAME way the rest of the project does it
+(integrated_ids/run_lab.py, integrated_ids/streams.py): traffic is
+captured for real with dumpcap on the loopback interface, not just
+logged in-memory at send time. The in-memory EventLog only supplies
+labels, matched to the captured packets by exact SHA256 of the payload
+plus connection + timestamp -- never trusted directly as "what the
+detector saw." This closes the gap from the earlier in-memory-only
+version, which skipped the TCP-stream-reconstruction step a real IDS
+actually has to do.
+
+Requires dumpcap (Wireshark) and Npcap's loopback capture driver --
+Windows only, same as integrated_ids/run_lab.py. If dumpcap isn't
+found, pass --no-pcap to fall back to the old in-memory-only mode
+(useful for quick iteration on a machine without Npcap, but the result
+then reflects detector logic under idealized capture conditions only
+-- see the module docstring discussion in the project writeup).
 
 3 masters, each owning one holding register (1, 2, 3), plus a read-only
 monitor. One master is randomly selected per test run to misbehave on
 its OWN existing connection (insider-threat model). All 7 of
-attacker.py's attacks are implemented here, not just the 4 that fit
-cleanly into a persistent-connection model -- bad_length needs an
-explicit reconnect afterward (see ATTACKS['bad_length'] below) since
-lying about the MBAP length field desyncs this connection's framing for
-anything sent on it afterward.
-
-Each attack instance is randomized, not templated: timing (which cycle
-it fires on, within a window instead of always the midpoint) and the
-attack's own parameters (jump size, flood size, bogus function code,
-out-of-range quantity) are all drawn from a per-run seeded RNG. Each
-attack type is also run across several different seeds (SEEDS_PER_ATTACK)
-instead of once, so recall per attack type is a real fraction, not a
-single coin flip.
+attacker.py's attacks are implemented, each randomized in timing (a
+random cycle in a window, not always the exact midpoint) and in its
+own parameters (jump size, flood size, bogus function code). Each
+attack type runs across SEEDS_PER_ATTACK independent seeds.
 """
+import argparse
 import random
+import shutil
 import socket
 import struct
 import subprocess
@@ -41,12 +50,20 @@ sys.path.insert(0, str(REPO / 'modbus_ids'))
 from generic_pipeline import build_generic_profile, struct_detect_generic, behavioral_detect_generic
 from evaluate import evaluate_struct, print_report, merge_per_type, merge_counts, evaluate_struct_counts
 
+# Reused, not reimplemented: the same TCP-stream reconstruction and
+# SHA256 ground-truth matching integrated_ids/run_lab.py already uses
+# and that was just verified working on real captures.
+from integrated_ids.lab import EventLog
+from integrated_ids.streams import load_capture, attach_labels
+
 PROTO_ID = 0
 
 # --- Tune these to trade off runtime vs. how much data/how many
-# attack samples you get. At the defaults this takes a few minutes. ---
+# attack samples you get. ---
 CYCLES = 300            # messages per role per run (normal + test runs)
 SEEDS_PER_ATTACK = 5    # independent randomized instances per attack type
+CAPTURE_SECONDS = 15    # dumpcap capture duration per run; must comfortably
+                        # exceed how long CYCLES actually takes to run
 
 
 def free_port():
@@ -73,10 +90,10 @@ def start_server():
 
 
 class Master:
-    def __init__(self, port, name, log, log_lock):
+    def __init__(self, port, name, log, log_lock=None):
         self.sock = socket.create_connection(('127.0.0.1', port), timeout=5)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.name, self.log, self.log_lock = name, log, log_lock
+        self.name, self.log = name, log
         self.tid = random.randrange(1, 20000)
         self.session = (*self.sock.getsockname(), *self.sock.getpeername())
 
@@ -90,9 +107,10 @@ class Master:
         return data
 
     def _log(self, raw, label):
-        with self.log_lock:
-            self.log.append({'ts': time.time(), 'session': self.session,
-                              'client': self.name, 'label': label, 'raw': raw})
+        # EventLog.add() is the SAME ground-truth log integrated_ids/lab.py
+        # uses -- records the raw bytes' SHA256, not the bytes themselves,
+        # as what later gets matched against the real captured packets.
+        self.log.add(raw, self.session, self.name, label)
 
     def request(self, func_code, addr, qty_or_value, label='normal'):
         self.tid = (self.tid + 1) % 65536
@@ -143,7 +161,6 @@ class Master:
 
 
 def _attack_illegal_func(m, role, rng, label):
-    # Any code never used by normal traffic (which only ever sends 3 or 6).
     code = rng.choice([0x07, 0x0B, 0x11, 0x16, 0x2B, 0x50, 0x61])
     m.request(code, rng.randint(0, 9), rng.randint(0, 9), label)
     return False
@@ -170,17 +187,15 @@ def _attack_read_flood(m, role, rng, label):
 
 
 def _attack_write_no_read(m, role, rng, label):
-    # Value itself stays in the normal band -- only the missing read
-    # before it is supposed to give this one away.
     m.request(6, role, rng.randint(490, 510), label)
     return False
 
 
 def _attack_value_jump(m, role, rng, label):
-    m.request(3, role, 1, 'normal')  # pre-read, so write_no_read doesn't also fire
+    m.request(3, role, 1, 'normal')
     jump_value = rng.choice([rng.randint(700, 999), rng.randint(0, 200)])
     m.request(6, role, jump_value, label)
-    m.request(6, role, rng.randint(495, 505), 'normal')  # settle back to normal
+    m.request(6, role, rng.randint(495, 505), 'normal')
     return False
 
 
@@ -195,19 +210,16 @@ ATTACKS = {
 }
 
 
-def run_scenario(port, seed, cycles=CYCLES, attack=None):
-    """Returns the flat list of logged request messages. attack is one of
-    None or a key in ATTACKS."""
-    log, lock = [], threading.Lock()
+def generate_traffic(port, log, seed, cycles=CYCLES, attack=None):
+    """Runs the 3-masters-plus-monitor scenario, logging ground truth into
+    `log` (an EventLog). Returns which master was selected (or None)."""
     selected = random.Random(seed).randrange(1, 4) if attack else None
     errors = []
 
     def worker(role):
         name = f'master_{role}' if role else 'monitor'
         rng = random.Random(seed + 100 * role)
-        m = Master(port, name, log, lock)
-        # Randomized TIMING: a random cycle within the middle 40% of the
-        # run, not always the exact midpoint.
+        m = Master(port, name, log)
         attack_cycle = rng.randint(int(cycles * 0.3), int(cycles * 0.7)) if role == selected else -1
         try:
             for i in range(cycles):
@@ -216,7 +228,7 @@ def run_scenario(port, seed, cycles=CYCLES, attack=None):
                     try:
                         if ATTACKS[attack](m, role, rng, label):
                             m.close()
-                            m = Master(port, name, log, lock)
+                            m = Master(port, name, log)
                     except Exception as exc:
                         errors.append(f'{name} attack: {exc!r}')
                 m.request(3, 0, 2)
@@ -233,61 +245,157 @@ def run_scenario(port, seed, cycles=CYCLES, attack=None):
     for t in threads: t.join(timeout=60)
     if errors:
         raise RuntimeError(errors)
-    return log, selected
+    return selected
+
+
+def run_captured_scenario(dumpcap, interface, out_dir, run_id, seed, attack=None, cycles=CYCLES):
+    """Same pattern as integrated_ids/run_lab.py: start a real dumpcap
+    capture on the loopback interface filtered to this run's port BEFORE
+    generating any traffic, generate the traffic (which separately logs
+    ground truth), then reconstruct the real captured packets and match
+    ground truth onto them by SHA256 -- never trust the in-memory log
+    directly as what the detector sees."""
+    folder = out_dir / run_id
+    folder.mkdir(parents=True, exist_ok=True)
+    server, port = start_server()
+    capture = folder / 'traffic.pcapng'
+    log = EventLog()
+    command = [dumpcap, '-i', interface, '-f', f'tcp port {port}',
+               '-a', f'duration:{CAPTURE_SECONDS}', '-w', str(capture)]
+    try:
+        with (folder / 'capture.log').open('w') as logfile:
+            recorder = subprocess.Popen(command, stdout=logfile, stderr=logfile,
+                                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            try:
+                deadline = time.monotonic() + 5
+                while not capture.exists():
+                    if recorder.poll() is not None or time.monotonic() > deadline:
+                        raise RuntimeError(f'Capture did not start; see {folder / "capture.log"}')
+                    time.sleep(.05)
+                time.sleep(.3)  # let dumpcap actually start sniffing before traffic begins
+                selected = generate_traffic(port, log, seed, cycles=cycles, attack=attack)
+                log.save(folder / 'events.jsonl')
+                if recorder.wait(timeout=CAPTURE_SECONDS + 5) != 0:
+                    raise RuntimeError(f'Capture failed; see {folder / "capture.log"}')
+            finally:
+                if recorder.poll() is None:
+                    recorder.terminate()
+                    recorder.wait(timeout=5)
+    finally:
+        server.kill()
+
+    messages, diagnostics = load_capture(capture, port, 'modbus')
+    match_stats = attach_labels(messages, log.events)
+    if match_stats['unmatched_messages']:
+        print(f'  WARNING [{run_id}]: {match_stats["unmatched_messages"]} captured messages '
+              f'had no matching ground-truth event (dropped packets or capture start race?)')
+    labeled = [m for m in messages if m.get('label', '').startswith(('normal', 'attack:'))]
+    return labeled, selected, diagnostics
 
 
 def main():
-    proc, port = start_server()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', default='multi_master_captures')
+    parser.add_argument('--dumpcap', default=shutil.which('dumpcap') or r'C:\Program Files\Wireshark\dumpcap.exe')
+    parser.add_argument('--interface', default=r'\Device\NPF_Loopback')
+    parser.add_argument('--no-pcap', action='store_true',
+                         help='skip real packet capture; log raw bytes in-memory only '
+                              '(no dumpcap/Npcap needed, but see the module docstring '
+                              '-- this tests detector logic under idealized capture '
+                              'conditions only, not real TCP-stream reconstruction)')
+    args = parser.parse_args()
+
+    if args.no_pcap:
+        _main_no_pcap()
+        return
+
+    out_dir = Path(args.out).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f'CYCLES={CYCLES}, SEEDS_PER_ATTACK={SEEDS_PER_ATTACK}, capturing with {args.dumpcap}')
+
+    train, selected = [], None
+    for ordinal, seed in enumerate([4001, 4002]):
+        msgs, _, _ = run_captured_scenario(args.dumpcap, args.interface, out_dir,
+                                            f'train_{ordinal:02d}', seed)
+        train += msgs
+    test_normal, _, _ = run_captured_scenario(args.dumpcap, args.interface, out_dir,
+                                               'test_normal', 4003)
+    for m in train + test_normal:
+        m['label'] = 'normal'
+    print(f'train={len(train)} test_normal={len(test_normal)}')
+
+    attack_files = []
+    for attack_idx, attack in enumerate(ATTACKS):
+        for s in range(SEEDS_PER_ATTACK):
+            seed = 6000 + attack_idx * 100 + s
+            run_id = f'{attack}_{s:02d}'
+            msgs, sel, _ = run_captured_scenario(args.dumpcap, args.interface, out_dir,
+                                                  run_id, seed, attack=attack)
+            attack_files.append((attack, s, msgs))
+            print(f'{attack} seed#{s}: selected attacker = master_{sel}, {len(msgs)} captured messages')
+
+    _evaluate(train, test_normal, attack_files)
+
+
+def _main_no_pcap():
+    print(f'(--no-pcap mode: idealized capture conditions only) CYCLES={CYCLES}, '
+          f'SEEDS_PER_ATTACK={SEEDS_PER_ATTACK}')
+    server, port = start_server()
     try:
-        print(f'Server up on {port}  (CYCLES={CYCLES}, SEEDS_PER_ATTACK={SEEDS_PER_ATTACK})')
-        train = run_scenario(port, seed=4001)[0] + run_scenario(port, seed=4002)[0]
-        test_normal = run_scenario(port, seed=4003)[0]
+        def run(seed, attack=None):
+            log = EventLog()
+            generate_traffic(port, log, seed, attack=attack)
+            return [{'raw': bytes.fromhex(e['raw_hex']), 'ts': e['ts'],
+                     'label': e['label'], 'client': e['client'],
+                     'session': tuple(e['connection'])} for e in log.events]
+
+        train = run(4001) + run(4002)
+        test_normal = run(4003)
         for m in train + test_normal:
             m['label'] = 'normal'
         print(f'train={len(train)} test_normal={len(test_normal)}')
 
-        # Several independent, randomized instances per attack type.
-        attack_files = []  # kept separate per run for the behavioral (per-file) evaluation
+        attack_files = []
         for attack_idx, attack in enumerate(ATTACKS):
             for s in range(SEEDS_PER_ATTACK):
-                # Deterministic, not Python's randomized str hash() -- same
-                # seed every run, so results are reproducible run to run.
                 seed = 6000 + attack_idx * 100 + s
-                msgs, selected = run_scenario(port, seed=seed, attack=attack)
+                msgs = run(seed, attack=attack)
                 attack_files.append((attack, s, msgs))
-                print(f'{attack} seed#{s}: selected attacker = master_{selected}, {len(msgs)} messages')
+                print(f'{attack} seed#{s}: {len(msgs)} messages')
 
-        profile = build_generic_profile(train)
-        print(f'\nInferred {len(profile.schemas)} clusters, write-like: {profile.write_like_clusters}\n')
-
-        # --- structural: per-message, safe to pool across all runs ---
-        all_msgs = list(test_normal)
-        for _, _, msgs in attack_files:
-            all_msgs += msgs
-        struct_alerts = [struct_detect_generic(m['raw'], profile) is not None for m in all_msgs]
-        per_type, fpr = evaluate_struct(all_msgs, struct_alerts)
-        print_report(f'GENERIC structural (multi-master, random attacker, {SEEDS_PER_ATTACK} seeds/attack)',
-                     per_type, fpr)
-
-        # --- behavioral: per-file, NOT merged-then-sorted (see run_generic_eval.py) ---
-        per_type_pieces, fp_tn_pieces = [], []
-        tn_sorted = sorted(test_normal, key=lambda m: m['ts'])
-        reasons = behavioral_detect_generic(tn_sorted, profile)
-        alerts = [r is not None for r in reasons]
-        pt, fp, tn = evaluate_struct_counts(tn_sorted, alerts)
-        per_type_pieces.append(pt); fp_tn_pieces.append((fp, tn))
-        for _, _, msgs in attack_files:
-            file_sorted = sorted(msgs, key=lambda m: m['ts'])
-            reasons = behavioral_detect_generic(file_sorted, profile)
-            alerts = [r is not None for r in reasons]
-            pt, fp, tn = evaluate_struct_counts(file_sorted, alerts)
-            per_type_pieces.append(pt); fp_tn_pieces.append((fp, tn))
-        per_type = merge_per_type(per_type_pieces)
-        fpr = merge_counts(fp_tn_pieces)
-        print_report(f'GENERIC behavioral (multi-master, random attacker, {SEEDS_PER_ATTACK} seeds/attack, per-file)',
-                     per_type, fpr)
+        _evaluate(train, test_normal, attack_files)
     finally:
-        proc.kill()
+        server.kill()
+
+
+def _evaluate(train, test_normal, attack_files):
+    profile = build_generic_profile(train)
+    print(f'\nInferred {len(profile.schemas)} clusters, write-like: {profile.write_like_clusters}\n')
+
+    all_msgs = list(test_normal)
+    for _, _, msgs in attack_files:
+        all_msgs += msgs
+    struct_alerts = [struct_detect_generic(m['raw'], profile) is not None for m in all_msgs]
+    per_type, fpr = evaluate_struct(all_msgs, struct_alerts)
+    print_report(f'GENERIC structural (multi-master, random attacker, {SEEDS_PER_ATTACK} seeds/attack)',
+                 per_type, fpr)
+
+    per_type_pieces, fp_tn_pieces = [], []
+    tn_sorted = sorted(test_normal, key=lambda m: m['ts'])
+    reasons = behavioral_detect_generic(tn_sorted, profile)
+    alerts = [r is not None for r in reasons]
+    pt, fp, tn = evaluate_struct_counts(tn_sorted, alerts)
+    per_type_pieces.append(pt); fp_tn_pieces.append((fp, tn))
+    for _, _, msgs in attack_files:
+        file_sorted = sorted(msgs, key=lambda m: m['ts'])
+        reasons = behavioral_detect_generic(file_sorted, profile)
+        alerts = [r is not None for r in reasons]
+        pt, fp, tn = evaluate_struct_counts(file_sorted, alerts)
+        per_type_pieces.append(pt); fp_tn_pieces.append((fp, tn))
+    per_type = merge_per_type(per_type_pieces)
+    fpr = merge_counts(fp_tn_pieces)
+    print_report(f'GENERIC behavioral (multi-master, random attacker, {SEEDS_PER_ATTACK} seeds/attack, per-file)',
+                 per_type, fpr)
 
 
 if __name__ == '__main__':
