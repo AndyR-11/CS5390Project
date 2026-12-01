@@ -11,14 +11,14 @@ Each attack pcap can be either:
     every message in the file is labeled as that attack
 
 Usage:
-    python3 run_demo_real_multi.py normal_traffic.pcapng \\
-        illegal_func.pcapng \\
-        bad_length.pcapng \\
-        out_of_range.pcapng \\
-        replay.pcapng \\
-        read_flood.pcapng \\
-        write_no_read.pcapng \\
-        value_jump.pcapng
+    python3 run_demo_real_multi.py ../pcaps/modbus/normal_traffic.pcapng \\
+        ../pcaps/modbus/illegal_func.pcapng \\
+        ../pcaps/modbus/bad_length.pcapng \\
+        ../pcaps/modbus/out_of_range.pcapng \\
+        ../pcaps/modbus/replay.pcapng \\
+        ../pcaps/modbus/read_flood.pcapng \\
+        ../pcaps/modbus/write_no_read.pcapng \\
+        ../pcaps/modbus/value_jump.pcapng
 
 Each attack filename (without extension) becomes its label, e.g.
 illegal_func.pcapng -> "attack:illegal_func". Rename your files to

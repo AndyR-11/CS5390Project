@@ -50,7 +50,7 @@ def main():
     from traffic_sim import generate_normal
     random.seed(5390)
     synthetic = generate_normal(4000)
-    real = load_payloads(root / "modbus_ids/normal_traffic.pcapng", 502)
+    real = load_payloads(root / "pcaps/modbus/normal_traffic.pcapng", 502)
     results = {"seed": 5390, "note": "Function code oracle is evaluation-only; not attack detection accuracy.",
                "experiments": []}
     for name, messages in [("synthetic", synthetic), ("real_modbus", real)]:
@@ -65,9 +65,11 @@ def main():
             int.from_bytes(m["raw"][4:6], "big") + 6 != len(m["raw"]) for m in real),
         "note": "Necessary length check only; does not prove absence of retransmissions."}
     (out / "validation.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    baseline = subprocess.run([sys.executable, "run_demo_real_multi.py", "normal_traffic.pcapng",
-        "illegal_func.pcapng", "bad_length.pcapng", "out_of_range.pcapng", "replay.pcapng",
-        "read_flood.pcapng", "write_no_read.pcapng", "value_jump.pcapng"],
+    pcap_dir = root / "pcaps/modbus"
+    baseline = subprocess.run([sys.executable, "run_demo_real_multi.py", str(pcap_dir/"normal_traffic.pcapng"),
+        str(pcap_dir/"illegal_func.pcapng"), str(pcap_dir/"bad_length.pcapng"), str(pcap_dir/"out_of_range.pcapng"),
+        str(pcap_dir/"replay.pcapng"), str(pcap_dir/"read_flood.pcapng"), str(pcap_dir/"write_no_read.pcapng"),
+        str(pcap_dir/"value_jump.pcapng")],
         cwd=root / "modbus_ids", capture_output=True, text=True, check=True)
     (out / "existing_detectors.txt").write_text(
         "PROVISIONAL: unchanged existing pipeline, heuristic port-based labels, hardcoded schema.\n"
