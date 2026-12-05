@@ -3,44 +3,40 @@ Builds normal-behavior profiles for OPC UA structure and
 statistics detection.
 """
 
-from infer_structure import infer
+from opcua_decode import decode_request_frame
 from detector_stats import peak_msg_rate
 
 
 class StructProfile:
     def __init__(self):
-        self.prefix_width = 3
-        self.clusters = []
-        self.cluster_map = {}
+        self.known_services = set()
+        self.known_nodes = set()
 
     def __repr__(self):
         return (
             "StructProfile("
-            f"prefix_width={self.prefix_width}, "
-            f"clusters={len(self.clusters)})"
+            f"known_services={sorted(self.known_services)}, "
+            f"known_nodes={len(self.known_nodes)})"
         )
 
 
-def build_struct_profile(
-    normal_messages,
-    prefix_width=3
-):
-    schema = infer(
-        normal_messages,
-        prefix_width=prefix_width,
-        min_cluster_size=1,
-    )
-
+def build_struct_profile(normal_messages):
+    # normal_messages are already per-frame (see the note in
+    # detector_struct.struct_detect) -- decode each message directly,
+    # not through split_uatcp_frames.
     p = StructProfile()
-
-    p.prefix_width = schema["prefix_width"]
-    p.clusters = schema["clusters"]
-
-    p.cluster_map = {
-        c["cluster_key_hex"]: c
-        for c in p.clusters
-    }
-
+    for m in normal_messages:
+        try:
+            event = decode_request_frame(m["raw"])
+        except Exception:
+            continue
+        if not event:
+            continue
+        p.known_services.add(event["service"])
+        if event["kind"] == "read":
+            p.known_nodes.update(event["nodes"])
+        elif event["kind"] == "write":
+            p.known_nodes.update(w["node"] for w in event["writes"])
     return p
 
 

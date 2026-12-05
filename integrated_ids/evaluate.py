@@ -1,13 +1,49 @@
 """Frozen train/validation/test evaluation with log-verified message labels."""
 import argparse
 import hashlib
+import importlib
 import json
 import struct
+import sys
 from pathlib import Path
 
 from .streams import load_capture, attach_labels, read_events
 from .detection import fit, score, rate_scores, normal_threshold, counts, fixed_windows
 from .behavior import decode, fit_behavior, predict_behavior
+
+_ROOT = Path(__file__).resolve().parent.parent
+
+_FLAT_MODULE_NAMES = (
+    'profile', 'detector_struct', 'detector_stats', 'parser', 'schema',
+    'infer_structure', 'chain_t1_t2', 'pcap_loader', 'opcua_decode',
+)
+
+
+def _load_non_blind_modules(protocol):
+    """Loads the real (non-blind) structure/profile modules for one
+    protocol, in isolation from the other protocol's same-named modules.
+    Returns a small namespace object with the functions evaluate() needs.
+    (Stats/rate is deliberately NOT loaded from here -- see the comment
+    above _non_blind_structure_flags for why non_blind_combined reuses the
+    existing, properly-calibrated rate_only signal instead.)"""
+    dirname = 'modbus_ids' if protocol == 'modbus' else 'opcua_ids'
+    dirpath = str(_ROOT / dirname)
+    for name in _FLAT_MODULE_NAMES:
+        sys.modules.pop(name, None)
+    old_path = sys.path[:]
+    sys.path.insert(0, dirpath)
+    try:
+        profile = importlib.import_module('profile')
+        detector_struct = importlib.import_module('detector_struct')
+    finally:
+        sys.path[:] = old_path
+
+    class _NonBlind:
+        pass
+    nb = _NonBlind()
+    nb.build_struct_profile = profile.build_struct_profile
+    nb.struct_detect = detector_struct.struct_detect
+    return nb
 
 
 def ownership_audit(messages, protocol):
@@ -53,6 +89,10 @@ def process_evidence(path, port):
             'response_reassembly': diagnostics}
 
 
+def _non_blind_structure_flags(protocol, nb, messages, struct_profile):
+    return [nb.struct_detect(m['raw'], struct_profile) is not None for m in messages]
+
+
 def evaluate(manifest_path):
     path = Path(manifest_path)
     manifest = json.loads(path.read_text())
@@ -95,6 +135,8 @@ def evaluate(manifest_path):
             raise ValueError('Each protocol needs independent train, validation and test runs')
         artifact, model = fit(train)
         reference = fit_behavior(train, protocol)
+        nb = _load_non_blind_modules(protocol)
+        nb_struct_profile = nb.build_struct_profile(train)
         val_structure, val_rates, val_window_rates = [], [], []
         for _, messages in validation_runs:
             val_structure += [s['score'] for s in score(messages, artifact, model)]
@@ -110,7 +152,8 @@ def evaluate(manifest_path):
                            'per_run': {}, 'aggregate': {}}
         all_messages = []
         all_flags = {k: [] for k in ['inferred_structure', 'rate_only', 'blind_combined',
-                                    'protocol_aware_behavior', 'hybrid_combined', 'uncalibrated_structure']}
+                                    'protocol_aware_behavior', 'hybrid_combined', 'uncalibrated_structure',
+                                    'non_blind_combined']}
         predictions = []
         all_windows, all_window_rate, all_window_hybrid = [], [], []
         for run, messages in test_runs:
@@ -119,11 +162,16 @@ def evaluate(manifest_path):
             rate = [s > rate_threshold for s in rate_scores(messages)]
             behavior_reasons, decode_errors = predict_behavior(messages, reference, protocol)
             behavior = [bool(r) for r in behavior_reasons]
+            non_blind_structure = _non_blind_structure_flags(protocol, nb, messages, nb_struct_profile)
             flags = {'inferred_structure': structural, 'rate_only': rate,
                      'blind_combined': [s or r for s, r in zip(structural, rate)],
                      'protocol_aware_behavior': behavior,
                      'hybrid_combined': [s or r or b for s, r, b in zip(structural, rate, behavior)],
-                     'uncalibrated_structure': [bool(s['score']) for s in scored]}
+                     'uncalibrated_structure': [bool(s['score']) for s in scored],
+                     # rate here is rate_only, not a separate non-blind stats module --
+                     # see the comment above _non_blind_structure_flags for why.
+                     'non_blind_combined': [ns or r or b for ns, r, b in
+                                            zip(non_blind_structure, rate, behavior)]}
             windows = fixed_windows(messages)
             window_rate = [w['rate'] > window_threshold for w in windows]
             window_hybrid = [r or any(structural[i] or behavior[i] for i in w['indices'])
