@@ -153,7 +153,7 @@ def evaluate(manifest_path):
         all_messages = []
         all_flags = {k: [] for k in ['inferred_structure', 'rate_only', 'blind_combined',
                                     'protocol_aware_behavior', 'hybrid_combined', 'uncalibrated_structure',
-                                    'non_blind_combined']}
+                                    'non_blind_combined', 'non_blind_structure']}
         predictions = []
         all_windows, all_window_rate, all_window_hybrid = [], [], []
         for run, messages in test_runs:
@@ -171,7 +171,8 @@ def evaluate(manifest_path):
                      # rate here is rate_only, not a separate non-blind stats module --
                      # see the comment above _non_blind_structure_flags for why.
                      'non_blind_combined': [ns or r or b for ns, r, b in
-                                            zip(non_blind_structure, rate, behavior)]}
+                                            zip(non_blind_structure, rate, behavior)],
+                     'non_blind_structure': non_blind_structure}
             windows = fixed_windows(messages)
             window_rate = [w['rate'] > window_threshold for w in windows]
             window_hybrid = [r or any(structural[i] or behavior[i] for i in w['indices'])
